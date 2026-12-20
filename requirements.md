@@ -25,3 +25,7 @@ Extract GPS, altitude, capture time, camera metadata, and supported DJI telemetr
 ## Validation preference
 
 Run tests only when Clay explicitly requests them. A deployment build is allowed as preparation for the requested change. Do not run unrelated test suites or suggested follow-up tasks.
+
+## API process safety
+
+Importing a media-repair module through a scoped API request must not launch its command-line workflow, repair unrelated projects, or terminate the API process. Command-line entry detection must remain safe after the Railway server is bundled. Preserve the scoped API repair action and explicitly invoked standalone CLI behavior.

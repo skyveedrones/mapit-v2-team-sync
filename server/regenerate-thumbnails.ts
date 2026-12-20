@@ -1,4 +1,6 @@
 /** Queue missing video metadata/playback and repair photo thumbnails. */
+import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getDb } from "./db";
 import { media } from "../drizzle/schema";
 import { eq, sql } from "drizzle-orm";
@@ -78,7 +80,11 @@ export async function regenerateMissingThumbnails(projectId?: number) {
   return results;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// esbuild puts this module in dist/index.js, so URL equality alone also matches
+// the API entrypoint. Only the explicitly invoked thumbnail CLI may run or exit.
+const entrypoint = process.argv[1];
+if (entrypoint && /^regenerate-thumbnails\.(?:ts|js|mjs|cjs)$/.test(basename(entrypoint))
+  && import.meta.url === pathToFileURL(entrypoint).href) {
   const projectId = process.argv[2] ? parseInt(process.argv[2]) : undefined;
   regenerateMissingThumbnails(projectId)
     .then(result => process.exit(result.failed.length > 0 ? 1 : 0))
