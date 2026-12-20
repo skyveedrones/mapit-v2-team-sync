@@ -1,4 +1,4 @@
-import { ClerkProvider, useAuth as useClerkAuth } from "@clerk/clerk-react";
+import { ClerkProvider, useClerk, useAuth as useClerkAuth } from "@clerk/clerk-react";
 import { trpc } from "@/lib/trpc";
 import { apiUrl } from "@/lib/apiBase";
 import { UNAUTHED_ERR_MSG } from '@shared/const';
@@ -6,7 +6,7 @@ import { initializeVersionCheck, startPeriodicVersionCheck } from "@/lib/version
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { httpLink, TRPCClientError } from "@trpc/client";
 import { createRoot } from "react-dom/client";
-import { useMemo, useEffect } from "react";
+import { useMemo, useEffect, useRef, useState } from "react";
 import superjson from "superjson";
 import { initializePostHog } from "@/lib/posthog";
 import App from "./App";
@@ -31,6 +31,7 @@ console.error = (...args: any[]) => {
 };
 
 const queryClient = new QueryClient();
+let readClerkSession: (() => { loaded: boolean; signedIn: boolean }) | undefined;
 
 // Check if current path is a demo route that doesn't require authentication
 const isDemoRoute = () => {
@@ -72,6 +73,11 @@ const redirectToLoginIfUnauthorized = (error: unknown) => {
   const isUnauthorized = error.message === UNAUTHED_ERR_MSG;
 
   if (!isUnauthorized) return;
+
+  // An API authorization error does not invalidate a Clerk session. Account
+  // sync recovery handles signed-in users; only confirmed sign-out can redirect.
+  const session = readClerkSession?.();
+  if (!session?.loaded || session.signedIn) return;
 
   window.location.href = "/login";
 };
@@ -121,10 +127,49 @@ function buildTrpcClient(getToken: () => Promise<string | null>) {
 }
 
 function AppWithClerkToken() {
-  const { getToken } = useClerkAuth();
+  const { getToken, isLoaded, userId } = useClerkAuth();
+  const clerk = useClerk();
+  readClerkSession = () => ({ loaded: clerk.loaded, signedIn: Boolean(clerk.user) });
   const trpcClient = useMemo(() => buildTrpcClient(getToken), [getToken]);
+  const identity = userId ?? null;
+  const previousIdentity = useRef<string | null | undefined>(undefined);
+  const [cacheIdentity, setCacheIdentity] = useState<string | null | undefined>(undefined);
+
+  // auth.me's key must remain shared for its existing consumers. Coordinate
+  // cache transitions once here, not on every useAuth mount. Gate the app while
+  // cancelling the old identity's requests so neither its user nor private query
+  // results can be rendered by a newly signed-in account.
+  useEffect(() => {
+    if (!isLoaded || cacheIdentity === identity) return;
+    let active = true;
+    const prepareIdentity = async () => {
+      try {
+        if (previousIdentity.current !== undefined && previousIdentity.current !== identity) {
+          await queryClient.cancelQueries();
+          if (!active) return;
+          queryClient.clear();
+        }
+        if (active) {
+          previousIdentity.current = identity;
+          setCacheIdentity(identity);
+        }
+      } catch (error) {
+        // Keep the app gated if a transition cannot complete; never leak a
+        // rejected preparation promise into the fatal startup handler.
+        console.error("[Auth Cache Recovery Error]", error);
+      }
+    };
+    void prepareIdentity();
+    return () => { active = false; };
+  }, [isLoaded, identity, cacheIdentity]);
+
   // Register token getter for REST fetch calls (overlay upload, document upload, etc.)
   useEffect(() => { registerClerkTokenGetter(getToken); }, [getToken]);
+
+  if (isLoaded && cacheIdentity !== identity) {
+    return <div className="min-h-screen bg-background flex items-center justify-center text-muted-foreground">Loading your account…</div>;
+  }
+
   return (
     <trpc.Provider client={trpcClient} queryClient={queryClient}>
       <QueryClientProvider client={queryClient}>

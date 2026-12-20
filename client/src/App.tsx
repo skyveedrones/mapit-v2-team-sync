@@ -9,6 +9,7 @@ import AuthError from "@/pages/AuthError";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Route, Switch, useLocation } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
+import { AuthRecovery } from "./components/AuthRecovery";
 import { GlobalBackground } from "./components/GlobalBackground";
 import { ThemeProvider } from "./contexts/ThemeContext";
 
@@ -47,7 +48,7 @@ import SignupPage from "./pages/SignupPage";
 import AdminDashboard from "./pages/AdminDashboard";
 import AdminUsers from "./pages/AdminUsers";
 import SurveyOcrPatterns from "./pages/SurveyOcrPatterns";
-import { AuthenticateWithRedirectCallback, useUser } from "@clerk/clerk-react";
+import { AuthenticateWithRedirectCallback } from "@clerk/clerk-react";
 import PrivacyPolicy from "./pages/PrivacyPolicy";
 import TermsOfService from "./pages/TermsOfService";
 import CoordinateConverter from "./pages/CoordinateConverter";
@@ -83,52 +84,45 @@ const ADMIN_ONLY_PATHS = ["/", "/dashboard", "/clients", "/users", "/billing", "
  * Allows unauthenticated access to demo project (ID: 1)
  */
 function ProtectedRoute({ component: Component, isDemoRoute = false }: { component: React.ComponentType; isDemoRoute?: boolean }) {
-  const { user, isAuthenticated, loading } = useAuth();
-  const { isSignedIn: clerkIsSignedIn } = useUser();
+  const { user, isAuthenticated, loading, isClerkLoaded, isClerkSignedIn, authStatus, refresh, logout } = useAuth();
   const [location, setLocation] = useLocation();
   const [loadingTooLong, setLoadingTooLong] = useState(false);
 
-  // If spinner has been showing for 12 seconds, offer a manual retry / sign-in option
+  // Clerk startup itself may stall; do not redirect before its state is known.
   useEffect(() => {
-    if (!loading) {
+    if (!loading && isClerkLoaded) {
       setLoadingTooLong(false);
       return;
     }
     const t = setTimeout(() => setLoadingTooLong(true), 12000);
     return () => clearTimeout(t);
-  }, [loading, clerkIsSignedIn, isAuthenticated]);
-
-  // Skip authentication check for demo routes
-  if (isDemoRoute) {
-    return <Component />;
-  }
+  }, [loading, isClerkLoaded, isClerkSignedIn, isAuthenticated]);
 
   useEffect(() => {
-    // BYPASS: If Clerk reports the user is signed in, never redirect to /login
-    // even if auth.me is still loading/retrying after an SSO callback. This
-    // prevents the redirect loop caused by the DB query not resolving in time.
-    if (clerkIsSignedIn) return;
+    // A signed-in session with a failed DB sync must recover here, not loop
+    // through the login page. Only a confirmed signed-out session can redirect.
+    if (isDemoRoute || !isClerkLoaded || isClerkSignedIn) return;
     if (!loading && !isAuthenticated) {
       window.location.href = getLoginUrl();
     }
-  }, [loading, isAuthenticated, clerkIsSignedIn, setLocation]);
+  }, [loading, isAuthenticated, isClerkLoaded, isClerkSignedIn, isDemoRoute]);
 
   // Onboarding guard: redirect pilots (non-client users) without an org to /onboarding/pilot
   // Bypassed on localhost for local development
   const isLocalDev = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
   useEffect(() => {
-    if (isLocalDev) return; // Skip onboarding redirect in local dev
+    if (isDemoRoute || isLocalDev) return; // Skip onboarding redirect in local dev
     if (!loading && isAuthenticated && user && !user.organizationId && user.role !== 'client' && user.role !== 'webmaster') {
       // Only redirect if not already on onboarding page
       if (location !== '/onboarding/pilot') {
         setLocation('/onboarding/pilot');
       }
     }
-  }, [loading, isAuthenticated, user, location, setLocation, isLocalDev]);
+  }, [loading, isAuthenticated, user, location, setLocation, isLocalDev, isDemoRoute]);
 
   // PHASE 2: Redirect client users away from admin-only routes
   useEffect(() => {
-    if (!loading && isAuthenticated && user?.role === 'client') {
+    if (!isDemoRoute && !loading && isAuthenticated && user?.role === 'client') {
       const isAdminRoute = ADMIN_ONLY_PATHS.some(
         (p) => location === p || location.startsWith(p + '/')
       );
@@ -136,11 +130,11 @@ function ProtectedRoute({ component: Component, isDemoRoute = false }: { compone
         setLocation('/portal');
       }
     }
-  }, [loading, isAuthenticated, user, location, setLocation]);
+  }, [loading, isAuthenticated, user, location, setLocation, isDemoRoute]);
 
   // Trial expiry guard: if trialing and past currentPeriodEnd, redirect to /pricing?expired=1
   useEffect(() => {
-    if (!loading && isAuthenticated && user) {
+    if (!isDemoRoute && !loading && isAuthenticated && user) {
       const isTrialing = user.subscriptionStatus === 'trialing';
       const periodEnd = user.currentPeriodEnd ? new Date(user.currentPeriodEnd).getTime() : null;
       const isExpired = periodEnd !== null && Date.now() > periodEnd;
@@ -149,10 +143,16 @@ function ProtectedRoute({ component: Component, isDemoRoute = false }: { compone
         setLocation('/pricing?expired=1');
       }
     }
-  }, [loading, isAuthenticated, user, location, setLocation]);
+  }, [loading, isAuthenticated, user, location, setLocation, isDemoRoute]);
 
-  // Show spinner only while loading — useAuth.meTimedOut already handles the DB-sync timeout
-  if (loading) {
+  // Keep hooks unconditional even for demo routes.
+  if (isDemoRoute) return <Component />;
+
+  if (authStatus === 'sync-error') {
+    return <AuthRecovery onRetry={refresh} onSignOut={logout} />;
+  }
+
+  if (loading || !isClerkLoaded) {
     return (
       <div className="min-h-screen flex items-center justify-center" style={{ backgroundColor: '#0a0a0a' }}>
         <div className="flex flex-col items-center gap-4">
@@ -163,7 +163,7 @@ function ProtectedRoute({ component: Component, isDemoRoute = false }: { compone
             </>
           ) : (
             <>
-              <p style={{ color: '#9ca3af', marginBottom: '0.5rem' }}>Taking longer than expected.</p>
+              <p style={{ color: '#9ca3af', marginBottom: '0.5rem' }}>Authentication is taking longer than expected.</p>
               <button
                 onClick={() => window.location.reload()}
                 style={{
@@ -178,26 +178,13 @@ function ProtectedRoute({ component: Component, isDemoRoute = false }: { compone
               >
                 Try Again
               </button>
-              <button
-                onClick={() => { window.location.href = getLoginUrl(); }}
-                style={{
-                  padding: '0.5rem 1.25rem',
-                  background: 'transparent',
-                  color: '#9ca3af',
-                  border: '1px solid #374151',
-                  borderRadius: '0.375rem',
-                  cursor: 'pointer',
-                }}
-              >
-                Sign In Again
-              </button>
             </>
           )}
         </div>
       </div>
     );
   }
-   if (!isAuthenticated) {
+  if (!isAuthenticated || !user) {
     return null;
   }
   // While client redirect is pending, render nothing to avoid flash

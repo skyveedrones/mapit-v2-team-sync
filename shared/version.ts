@@ -3,15 +3,15 @@
  *
  * AUTOMATICALLY UPDATED — do not edit manually.
  * Updated by: scripts/generate-version.mjs
- * Last updated: 2026-12-20T04:46:39.701Z
+ * Last updated: 2026-12-20T17:42:28.570Z
  */
 
 export const APP_VERSION = {
-  version: '2.4.331',
-  commit: 'fc5155d',
+  version: '2.4.332',
+  commit: 'ab494f3',
   branch: 'main',
   buildDate: new Date().toISOString(),
-  buildTimestamp: 1797741999701,
+  buildTimestamp: 1797788548570,
 };
 
 /** Format: v2.4.3 (edc19a79) - Apr 12, 2026 */

@@ -18,6 +18,7 @@ import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { DashboardLayoutSkeleton } from './DashboardLayoutSkeleton';
 import { Button } from "./ui/button";
+import { AuthRecovery } from "./AuthRecovery";
 
 const allMenuItems = [
   { icon: Plane, label: "Hire a Pilot", path: "https://www.skyveedrones.com", external: true },
@@ -59,10 +60,14 @@ export default function DashboardLayout({
 }: {
   children: React.ReactNode;
 }) {
-  const { loading, user } = useAuth();
+  const { loading, user, isClerkLoaded, isClerkSignedIn, refresh, logout } = useAuth();
 
-  if (loading) {
+  if (loading || !isClerkLoaded) {
     return <DashboardLayoutSkeleton />
+  }
+
+  if (!user && isClerkSignedIn) {
+    return <AuthRecovery onRetry={refresh} onSignOut={logout} />;
   }
 
   if (!user) {

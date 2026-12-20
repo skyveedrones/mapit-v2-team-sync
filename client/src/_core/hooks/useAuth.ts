@@ -1,25 +1,14 @@
 /**
- * useAuth — Clerk-backed auth hook.
- *
- * Preserves the same return shape as the old Manus-based hook so all existing
- * consumers (40+ files) continue to work without modification:
- *   { user, loading, error, isAuthenticated, logout, refresh }
- *
- * `user` is the tRPC `auth.me` record (DB row), not the Clerk user object.
- * Clerk manages the session; tRPC `auth.me` syncs the DB row.
- *
- * Timeout fallback: if Clerk hasn't loaded within 3 seconds (e.g. production
- * keys on a non-allowed domain in dev/preview), treat the user as
- * unauthenticated so the Sign In button always renders instead of staying
- * hidden forever.
- *
- * auth.me timeout: if Clerk is signed in but auth.me never resolves within
- * 10 seconds, force loading=false so ProtectedRoute stops spinning and
- * redirects to login instead of hanging forever.
+ * Clerk owns the session; auth.me supplies the verified MAPIT DB user.
+ * Keep the original hook fields for existing consumers, with additive sync state.
+ * A timeout exposes recovery controls, never authenticated application content.
  */
 import { useClerk, useUser } from "@clerk/clerk-react";
 import { trpc } from "@/lib/trpc";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+
+const ACCOUNT_SYNC_TIMEOUT_MS = 5000;
+const MAX_EMPTY_RESULTS = 4;
 
 type UseAuthOptions = {
   redirectOnUnauthenticated?: boolean;
@@ -29,87 +18,138 @@ type UseAuthOptions = {
 export function useAuth(options?: UseAuthOptions) {
   const { redirectOnUnauthenticated = false, redirectPath = "/login" } =
     options ?? {};
-
-  const { isLoaded: clerkLoaded, isSignedIn } = useUser();
+  const { isLoaded: clerkLoaded, isSignedIn, user: clerkUser } = useUser();
   const { signOut } = useClerk();
   const utils = trpc.useUtils();
+  const isClerkSignedIn = clerkLoaded && Boolean(isSignedIn);
+  const clerkUserId = clerkUser?.id;
 
-  // Fallback: treat Clerk as "loaded but not signed in" after 3 s if it never
-  // initialises (production keys on a non-allowed domain in dev/preview).
-  const [timedOut, setTimedOut] = useState(false);
+  // Preserve the marketing-page fallback if Clerk cannot initialize. This does
+  // not manufacture a signed-in session or a verified DB user.
+  const [clerkTimedOut, setClerkTimedOut] = useState(false);
   useEffect(() => {
-    if (clerkLoaded) return;
-    const t = setTimeout(() => setTimedOut(true), 3000);
-    return () => clearTimeout(t);
-  }, [clerkLoaded]);
-
-  const effectivelyLoaded = clerkLoaded || timedOut;
-
-  // Only fetch the DB user row when Clerk says the user is signed in.
-  // retry: 2 + retryDelay handles the brief window after an SSO callback where
-  // Clerk reports isSignedIn=true but getToken() hasn't hydrated yet, causing
-  // the first auth.me request to arrive with no Bearer token (ctx.user = null).
-  const meQuery = trpc.auth.me.useQuery(undefined, {
-    enabled: clerkLoaded && Boolean(isSignedIn),
-    retry: 5,
-    retryDelay: 1500,
-    refetchOnWindowFocus: false,
-  });
-
-  // Hard timeout: if Clerk is signed in but auth.me never resolves within
-  // 5 seconds, stop showing the spinner and treat the user as authenticated
-  // so ProtectedRoute renders the dashboard instead of hanging forever.
-  const [meTimedOut, setMeTimedOut] = useState(false);
-  useEffect(() => {
-    if (!isSignedIn || meQuery.data || meQuery.isError) {
-      setMeTimedOut(false);
+    if (clerkLoaded) {
+      setClerkTimedOut(false);
       return;
     }
-    const t = setTimeout(() => setMeTimedOut(true), 5000);
-    return () => clearTimeout(t);
-  }, [isSignedIn, meQuery.data, meQuery.isError]);
+    const timer = setTimeout(() => setClerkTimedOut(true), 3000);
+    return () => clearTimeout(timer);
+  }, [clerkLoaded]);
+
+  const meQuery = trpc.auth.me.useQuery(undefined, {
+    enabled: isClerkSignedIn,
+    retry: 2,
+    retryDelay: 1000,
+    refetchOnWindowFocus: false,
+    // auth.me can successfully return null during token hydration. React Query's
+    // error retry does not cover that case. Count shared query results rather than
+    // starting a separate retry loop for each of the many hook consumers.
+    refetchInterval: query => {
+      const row = query.state.data;
+      const matchesIdentity = row && (
+        row.clerkUserId === clerkUserId ||
+        (!row.clerkUserId && row.openId === clerkUserId)
+      );
+      return isClerkSignedIn && query.state.status === "success" &&
+        !matchesIdentity && query.state.dataUpdateCount < MAX_EMPTY_RESULTS
+        ? 1000
+        : false;
+    },
+  });
+
+  // The query key stays unchanged for existing auth.me consumers. Never expose a
+  // cached row belonging to a previous Clerk identity, including during sign-out.
+  const row = meQuery.data;
+  const user = isClerkSignedIn && row && (
+    row.clerkUserId === clerkUserId ||
+    (!row.clerkUserId && row.openId === clerkUserId)
+  ) ? row : null;
+
+  const [meTimedOut, setMeTimedOut] = useState(false);
+  const [recoveryAttempt, setRecoveryAttempt] = useState(0);
+  useEffect(() => {
+    setMeTimedOut(false);
+    if (!isClerkSignedIn || user) return;
+    const timer = setTimeout(() => setMeTimedOut(true), ACCOUNT_SYNC_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [isClerkSignedIn, clerkUserId, user?.id, recoveryAttempt]);
+
+  const syncFailed = isClerkSignedIn && !user && (meTimedOut || meQuery.isError);
+  const authStatus = !clerkLoaded
+    ? "clerk-loading"
+    : !isClerkSignedIn
+      ? "signed-out"
+      : user
+        ? "authenticated"
+        : syncFailed
+          ? "sync-error"
+          : "syncing";
+  const loading = (!clerkLoaded && !clerkTimedOut) ||
+    (isClerkSignedIn && !user && !syncFailed);
+  const error = meQuery.error ?? (syncFailed
+    ? new Error("MAPIT could not connect to your account")
+    : null);
+
+  const refresh = useCallback(async () => {
+    setRecoveryAttempt(attempt => attempt + 1);
+    setMeTimedOut(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Resolve the caller after a short wait without abandoning the query: a
+      // late successful response can still recover the page. Handle rejection
+      // even if it arrives after the timeout (main has a fatal rejection handler).
+      return await Promise.race([
+        (async () => {
+          // Refetch alone can join an indefinitely pending first request. An
+          // explicit recovery attempt must be able to start a fresh request.
+          await utils.auth.me.cancel();
+          return meQuery.refetch({ throwOnError: false });
+        })().catch(() => meQuery),
+        new Promise<typeof meQuery>(resolve => {
+          timer = setTimeout(() => resolve(meQuery), ACCOUNT_SYNC_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      return meQuery;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }, [meQuery, utils]);
 
   const logout = useCallback(async () => {
     await signOut();
+    await utils.auth.me.cancel();
     utils.auth.me.setData(undefined, null);
-    await utils.auth.me.invalidate();
   }, [signOut, utils]);
 
-  const state = useMemo(() => {
-    const meLoading = Boolean(isSignedIn) && meQuery.isLoading && !meTimedOut;
-    const loading = !effectivelyLoaded || meLoading;
-    const user = meQuery.data ?? null;
-    return {
-      user,
-      loading,
-      error: meQuery.error ?? null,
-      // If DB sync timed out, treat Clerk session as authenticated so the dashboard renders
-      isAuthenticated: Boolean(isSignedIn) && (Boolean(user) || meTimedOut),
-    };
-  }, [effectivelyLoaded, isSignedIn, meQuery.data, meQuery.error, meQuery.isLoading, meTimedOut]);
-
-  // Side effect: persist user info to localStorage (must be outside useMemo)
   useEffect(() => {
-    localStorage.setItem("manus-runtime-user-info", JSON.stringify(state.user));
-  }, [state.user]);
+    try {
+      localStorage.setItem("manus-runtime-user-info", JSON.stringify(user));
+    } catch {
+      // Storage restrictions must not prevent account recovery.
+    }
+  }, [user]);
 
   useEffect(() => {
-    if (!redirectOnUnauthenticated) return;
-    if (state.loading) return;
-    if (state.user) return;
+    if (!redirectOnUnauthenticated || loading || !clerkLoaded) return;
+    // A signed-in Clerk session with a missing DB row is a sync failure, not a
+    // reason to restart login (and loop through the same SSO callback).
+    if (isClerkSignedIn || user) return;
     if (typeof window === "undefined") return;
     if (window.location.pathname === redirectPath) return;
     window.location.href = redirectPath;
-  }, [
-    redirectOnUnauthenticated,
-    redirectPath,
-    state.loading,
-    state.user,
-  ]);
+  }, [redirectOnUnauthenticated, redirectPath, loading, clerkLoaded, isClerkSignedIn, user]);
 
   return {
-    ...state,
-    refresh: () => meQuery.refetch(),
+    user,
+    loading,
+    error,
+    isAuthenticated: isClerkSignedIn && Boolean(user),
+    isClerkLoaded: clerkLoaded,
+    isClerkSignedIn,
+    authStatus,
+    isSyncing: isClerkSignedIn && !user && meQuery.isFetching,
+    refresh,
     logout,
   };
 }

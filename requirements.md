@@ -4,6 +4,12 @@
 
 Keep the existing React/TypeScript application and Git history. Production uses Cloudflare Pages for the frontend, Railway for the backend, GitHub main for deployment, Clerk authentication, Stripe billing, and Cloudflare R2 media storage. Do not introduce Manus-dependent production processing. Preserve existing project, media, GIS, survey, client, and subscription behavior.
 
+## Authentication and account recovery
+
+Use Clerk for identity and the verified backend user record for application access. A timeout or a signed-in Clerk session without a resolved database account must not count as authenticated application access. Protected routes and dashboard layouts must use the same account-readiness state. Preserve existing server-side project and administrator authorization.
+
+When an already signed-in user's account is unresolved or the Railway API is unavailable, show an explicit account-connection recovery state with retry and sign-out actions. Do not send the user repeatedly through Sign in and back to the dashboard. Retry missing-account responses within bounded limits, and do not reuse another Clerk identity's cached account. Preserve checkout-intent redirects and existing role, onboarding, and trial guards.
+
 ## Video upload and playback
 
 Every uploaded video is checked using its actual primary video stream, not its extension, filename, resolution, or estimated bitrate. Detect H.264 versus H.265/HEVC. Preserve compatible H.264 without re-encoding. After successful upload, convert H.265/HEVC to an H.264 MP4 playback copy with browser-compatible pixel format, optional audio, and fast-start metadata. Preserve original dimensions and frame rate. Keep the untouched original file.
