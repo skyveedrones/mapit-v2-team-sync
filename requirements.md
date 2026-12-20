@@ -14,6 +14,8 @@ When an already signed-in user's account is unresolved or the Railway API is una
 
 Every uploaded video is checked using its actual primary video stream, not its extension, filename, resolution, or estimated bitrate. Detect H.264 versus H.265/HEVC. Preserve compatible H.264 without re-encoding. After successful upload, convert H.265/HEVC to an H.264 MP4 playback copy with browser-compatible pixel format, optional audio, and fast-start metadata. Preserve original dimensions and frame rate. Keep the untouched original file.
 
+The Railway runtime must contain FFmpeg, FFprobe, and ExifTool through the active Railpack builder. These tools must be available in the final running image, not just during a build or in an unused Nixpacks declaration. Requeue only the specifically reported failed video after repairing the dependency.
+
 Upload finalization must not wait for long video processing. Persist processing jobs/status in the existing media record. Use bounded Railway processing, restart recovery, clear failure states, and an explicit retry action. Do not automatically reprocess unrelated existing media.
 
 Use the completed H.264 copy for playback and generate a thumbnail. Display codec-check/conversion status and refresh changed media without requiring a new upload. Keep original-download behavior.
