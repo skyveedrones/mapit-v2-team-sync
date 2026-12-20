@@ -64,6 +64,7 @@ import { toast } from "sonner";
 import { WatermarkDialog } from "./WatermarkDialog";
 import { GPSEditDialog } from "./GPSEditDialog";
 import { MediaMetadataDisplay } from "./MediaMetadataDisplay";
+import { getVideoPlaybackUrl, getVideoProcessingLabel } from "../shared/videoPlayback";
 
 // ── Cloudinary gallery thumbnail helper ──────────────────────────────────────
 // Inserts w_400,h_400,c_fill,q_auto,f_auto into Cloudinary delivery URLs
@@ -181,7 +182,7 @@ const MediaCard = memo(function MediaCard({
       {item.mediaType === "video" && (!thumbSrc || thumbnailFailed) ? (
         <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-muted text-muted-foreground">
           <FileVideo className="h-10 w-10" />
-          <span className="text-xs font-medium">Preview unavailable</span>
+          <span className="text-xs font-medium">{item.transcodeStatus === "pending" || item.transcodeStatus === "processing" ? getVideoProcessingLabel(item) : "Preview unavailable"}</span>
         </div>
       ) : (
         <LazyImage
@@ -202,7 +203,7 @@ const MediaCard = memo(function MediaCard({
           </div>
           {/* VIDEO label badge at bottom-left */}
           <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-bold tracking-wider">
-            VIDEO
+            {getVideoProcessingLabel(item) || "VIDEO"}
           </div>
         </div>
       )}
@@ -384,9 +385,22 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
   const dialogContentRef = useRef<HTMLDivElement>(null);
 
   // Fetch media - use demo procedure for unauthenticated demo access
+  const queryOptions = {
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    refetchInterval: (query: { state: { data?: Media[] } }) => {
+      const data = query.state.data;
+      return data?.some((item) => item.mediaType === "video" && (
+        item.transcodeStatus === "pending" || item.transcodeStatus === "processing" ||
+        item.processingStatus === "pending" || item.processingStatus === "processing"
+      ))
+        ? 3000
+        : false;
+    },
+  };
   const { data: mediaList, isLoading } = isDemoProject
-    ? trpc.media.listDemo.useQuery({ projectId, flightId }, { staleTime: Infinity, refetchOnWindowFocus: false })
-    : trpc.media.list.useQuery({ projectId, flightId }, { staleTime: Infinity, refetchOnWindowFocus: false });
+    ? trpc.media.listDemo.useQuery({ projectId, flightId }, queryOptions)
+    : trpc.media.list.useQuery({ projectId, flightId }, queryOptions);
   const deleteMutation = trpc.media.delete.useMutation();
   const updateNotesMutation = trpc.media.updateNotes.useMutation({
     onSuccess: () => {
@@ -428,7 +442,9 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
     onSuccess: (result) => {
       setIsRegenerating(false);
       utils.media.list.invalidate({ projectId, flightId });
-      if (result.successCount > 0) {
+      if (result.queuedCount > 0) {
+        toast.info(`Queued ${result.queuedCount} video${result.queuedCount === 1 ? "" : "s"} for metadata and thumbnail repair`);
+      } else if (result.successCount > 0) {
         toast.success(result.failCount > 0
           ? 'Some video metadata and thumbnails could not be repaired'
           : 'Video metadata and thumbnails repaired');
@@ -443,6 +459,16 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
       toast.error(`Failed to repair video metadata and thumbnails: ${error.message}`);
     },
   });
+
+  // Keep the open modal backed by the refreshed server record (including the
+  // eventual transcoded URL/thumbnail) without replacing original metadata.
+  useEffect(() => {
+    if (!selectedMedia || !mediaList) return;
+    const refreshed = mediaList.find((item) => item.id === selectedMedia.id);
+    if (refreshed) {
+      setSelectedMedia((current) => current ? { ...refreshed, notes: current.notes, issueReportType: current.issueReportType, issueStatus: current.issueStatus, issueWorkflowAction: current.issueWorkflowAction } : refreshed);
+    }
+  }, [mediaList, selectedMedia?.id]);
 
   // Create GPS marker number mapping based on capture time (flight path order)
   // This ensures numbers stay consistent with map markers regardless of gallery sorting
@@ -879,7 +905,7 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
                         disabled={isRegenerating}
                       >
                         <RefreshCw className={`h-4 w-4 mr-2 ${isRegenerating ? 'animate-spin' : ''}`} />
-                        {isRegenerating ? 'Repairing...' : 'Repair video metadata & thumbnails'}
+                        {isRegenerating ? 'Queueing repair...' : 'Process video & repair thumbnails'}
                       </DropdownMenuItem>
                       {canDeleteMedia && (
                       <>
@@ -1136,7 +1162,7 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
                 ) : (
                   <div className={`relative ${isFullscreen ? "h-full flex items-center justify-center" : ""}`}>
                     <video
-                      key={selectedMedia.id}
+                      key={getVideoPlaybackUrl({ url: selectedMedia.url, transcodedUrl: selectedMedia.transcodedUrl, transcodeStatus: selectedMedia.transcodeStatus })}
                       controls
                       controlsList="nodownload"
                       playsInline
@@ -1148,10 +1174,18 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
                       preload="metadata"
                     >
                       {/* Provide multiple source options for better compatibility */}
-                      <source src={selectedMedia.url} type={selectedMedia.mimeType || 'video/mp4'} />
-                      <source src={selectedMedia.url} type="video/mp4" />
+                      <source src={getVideoPlaybackUrl({ url: selectedMedia.url, transcodedUrl: selectedMedia.transcodedUrl, transcodeStatus: selectedMedia.transcodeStatus })} type="video/mp4" />
                       Your browser does not support the video tag.
                     </video>
+                    {selectedMedia.transcodeStatus === "pending" && (
+                      <div className="absolute bottom-2 left-2 rounded bg-black/75 px-2 py-1 text-xs text-white">Checking video; original playback may be available.</div>
+                    )}
+                    {selectedMedia.transcodeStatus === "processing" && (
+                      <div className="absolute bottom-2 left-2 rounded bg-black/75 px-2 py-1 text-xs text-white">{getVideoProcessingLabel(selectedMedia)}; original playback may be available.</div>
+                    )}
+                    {selectedMedia.transcodeStatus === "failed" && (
+                      <div className="absolute bottom-2 left-2 rounded bg-red-950/85 px-2 py-1 text-xs text-white">Video processing failed. Try “Process video & repair thumbnails”.</div>
+                    )}
                     {/* Video info overlay */}
                     <div className="absolute top-2 right-2 px-2 py-1 rounded bg-black/70 text-white text-xs flex items-center gap-1">
                       <FileVideo className="h-3 w-3" />

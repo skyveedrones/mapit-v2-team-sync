@@ -21,11 +21,13 @@ import {
   PutBucketCorsCommand,
   CreateMultipartUploadCommand,
   UploadPartCopyCommand,
+  UploadPartCommand,
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
   HeadObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { open, stat } from "node:fs/promises";
 
 // ─── config ─────────────────────────────────────────────────────────────────
 
@@ -139,6 +141,53 @@ export async function storagePut(
   );
 
   return { key, url: `${publicUrl}/${key}` };
+}
+
+/** Upload a large playback file using at most one 16 MiB part in memory. */
+export async function storagePutFile(
+  relKey: string, filePath: string, contentType = "video/mp4", signal?: AbortSignal
+): Promise<{ key: string; url: string }> {
+  const { client, bucket, publicUrl } = getR2Config();
+  const key = normalizeKey(relKey);
+  const { size } = await stat(filePath);
+  if (!size || size > 8 * 1024 ** 3) throw new Error("Playback file is empty or exceeds the 8 GiB processing limit");
+  const upload = await client.send(new CreateMultipartUploadCommand({
+    Bucket: bucket, Key: key, ContentType: contentType,
+  }), { abortSignal: signal });
+  if (!upload.UploadId) throw new Error("Could not initialize playback upload");
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    file = await open(filePath, "r");
+    const parts: { ETag: string; PartNumber: number }[] = [];
+    const chunkSize = 16 * 1024 * 1024;
+    for (let offset = 0, part = 1; offset < size; part++) {
+      signal?.throwIfAborted();
+      const body = Buffer.allocUnsafe(Math.min(chunkSize, size - offset));
+      let filled = 0;
+      while (filled < body.length) {
+        const { bytesRead } = await file.read(body, filled, body.length - filled, offset + filled);
+        if (!bytesRead) throw new Error("Unexpected end of playback file");
+        filled += bytesRead;
+      }
+      const result = await client.send(new UploadPartCommand({
+        Bucket: bucket, Key: key, UploadId: upload.UploadId, PartNumber: part, Body: body,
+      }), { abortSignal: signal });
+      if (!result.ETag) throw new Error("Playback upload part has no ETag");
+      parts.push({ ETag: result.ETag, PartNumber: part });
+      offset += body.length;
+    }
+    await client.send(new CompleteMultipartUploadCommand({
+      Bucket: bucket, Key: key, UploadId: upload.UploadId, MultipartUpload: { Parts: parts },
+    }), { abortSignal: signal });
+    return { key, url: `${publicUrl}/${key}` };
+  } catch (error) {
+    await client.send(new AbortMultipartUploadCommand({
+      Bucket: bucket, Key: key, UploadId: upload.UploadId,
+    }), { abortSignal: AbortSignal.timeout(10_000) }).catch(() => {});
+    throw error;
+  } finally {
+    await file?.close();
+  }
 }
 
 /**

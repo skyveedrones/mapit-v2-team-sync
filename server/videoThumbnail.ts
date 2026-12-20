@@ -1,137 +1,146 @@
 /**
- * Server-side video thumbnail extraction using FFmpeg.
- * Extracts a single frame at 1 second (or 10% of duration) as a JPEG buffer.
- * Used as a fallback when the client cannot generate a thumbnail (e.g., H.265/HEVC).
+ * Server-side video thumbnails from a local file or trusted HTTP(S) URL.
+ * Main video frames exclude attached cover art. If decoding fails (e.g. HEVC),
+ * an explicitly identified attached MJPEG cover can still provide a thumbnail.
  */
-import ffmpeg from "fluent-ffmpeg";
-import * as fs from "fs";
-import * as path from "path";
-import * as os from "os";
+import { execFile } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as os from "node:os";
 import { nanoid } from "nanoid";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 
-// Use bundled ffmpeg binary from @ffmpeg-installer/ffmpeg when available,
-// otherwise fall back to system ffmpeg (e.g., Railway Nixpacks).
-function setFfmpegPath(): void {
-  if (process.env.FFMPEG_PATH) {
-    ffmpeg.setFfmpegPath(process.env.FFMPEG_PATH);
-    return;
+/** Prefer Railway's current system binary over the old optional bundled binary. */
+function getFfmpegPath(): string {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+  for (const directory of (process.env.PATH || "").split(path.delimiter)) {
+    const candidate = path.join(directory || ".", "ffmpeg");
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* continue searching PATH */ }
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    // ESM-safe optional dependency lookup, only if system ffmpeg is absent.
     const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
-    if (ffmpegInstaller?.path && fs.existsSync(ffmpegInstaller.path)) {
-      ffmpeg.setFfmpegPath(ffmpegInstaller.path);
-      console.log("[VideoThumbnail] Using bundled ffmpeg:", ffmpegInstaller.path);
-      return;
-    }
-  } catch {
-    // @ffmpeg-installer/ffmpeg not available — fall through to system ffmpeg
-  }
-  console.log("[VideoThumbnail] Using system ffmpeg");
+    if (ffmpegInstaller?.path && fs.existsSync(ffmpegInstaller.path)) return ffmpegInstaller.path;
+  } catch { /* optional installer not available */ }
+  return "ffmpeg";
 }
 
-setFfmpegPath();
-
-// Kill timed-out decoders; a Promise timeout alone leaves FFmpeg running.
-async function renderFrame(source: string, outputPath: string, seek: number): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const command = ffmpeg(source);
-    if (/^https?:\/\//i.test(source)) {
-      command.inputOptions(["-rw_timeout", "10000000"]);
-    }
-    const timer = setTimeout(() => {
-      command.kill("SIGKILL");
-      reject(new Error("Video thumbnail extraction timed out"));
-    }, 20_000);
-    command.seekInput(seek).frames(1)
-      .outputOptions(["-map", "0:v:0", "-an", "-threads", "1", "-vf", "scale=480:-2", "-q:v", "3", "-y"])
-      .output(outputPath)
-      .on("end", () => { clearTimeout(timer); resolve(); })
-      .on("error", (error) => { clearTimeout(timer); reject(error); })
-      .run();
+function run(binary: string, args: string[], timeout: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // execFile never invokes a shell; timeout kills the child rather than merely
+    // rejecting a racing Promise. Do not expose errors containing signed URLs.
+    execFile(binary, args, { timeout, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 },
+      (error, stdout) => error
+        ? reject(new Error("Video thumbnail command failed or timed out"))
+        : resolve(stdout));
   });
 }
 
+async function renderFrame(source: string, outputPath: string, seek: number, coverIndex?: number): Promise<void> {
+  const args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"];
+  if (/^https?:\/\//i.test(source)) args.push("-rw_timeout", "10000000");
+  // -threads before -i bounds the decoder, not just the JPEG encoder.
+  args.push("-threads", "1");
+  if (coverIndex === undefined && seek > 0) args.push("-ss", String(seek));
+  args.push("-i", source, "-map", coverIndex === undefined ? "0:V:0" : `0:${coverIndex}`,
+    "-frames:v", "1", "-an", "-sn", "-dn", "-threads", "1",
+    "-filter_threads", "1", "-filter_complex_threads", "1",
+    "-vf", "scale=480:-2", "-c:v", "mjpeg", "-q:v", "3", outputPath);
+  await run(getFfmpegPath(), args, 20_000);
+}
+
+async function attachedMjpegIndex(source: string): Promise<number | null> {
+  const args = ["-v", "error", "-rw_timeout", "10000000", "-threads", "1",
+    "-show_entries", "stream=index,codec_type,codec_name:stream_disposition=attached_pic",
+    "-of", "json", source];
+  const output = await run(process.env.FFPROBE_PATH || "ffprobe", args, 10_000);
+  const probe = JSON.parse(output);
+  const stream = (Array.isArray(probe?.streams) ? probe.streams : []).find((candidate: any) =>
+    candidate.codec_type === "video" && candidate.codec_name === "mjpeg" &&
+    Number(candidate.disposition?.attached_pic) === 1 && Number.isInteger(candidate.index) && candidate.index >= 0);
+  return stream?.index ?? null;
+}
+
+function readFrame(outputPath: string): Buffer {
+  const frame = fs.readFileSync(outputPath);
+  if (frame.length === 0) throw new Error("Empty video frame");
+  return frame;
+}
+
+function removePartialFrame(outputPath: string): void {
+  try { fs.unlinkSync(outputPath); } catch { /* no partial output */ }
+}
+
 async function extractFrame(source: string, outputPath: string, seek: number): Promise<Buffer> {
-  try {
-    await renderFrame(source, outputPath, seek);
-    const frame = fs.readFileSync(outputPath);
-    if (frame.length === 0) throw new Error("Empty video frame");
-    return frame;
-  } catch (error) {
-    if (seek <= 0) throw error;
-    try { fs.unlinkSync(outputPath); } catch { /* no partial output */ }
-    await renderFrame(source, outputPath, 0);
-    const frame = fs.readFileSync(outputPath);
-    if (frame.length === 0) throw new Error("Empty video frame");
-    return frame;
+  const localOrUrl = /^file:\/\//i.test(source) ? fileURLToPath(source) : source;
+  const safeSeek = Number.isFinite(seek) && seek > 0 ? seek : 0;
+  for (const timestamp of safeSeek > 0 ? [safeSeek, 0] : [0]) {
+    try {
+      await renderFrame(localOrUrl, outputPath, timestamp);
+      return readFrame(outputPath);
+    } catch { removePartialFrame(outputPath); }
   }
+  // A cover is a fallback thumbnail only, never the stream used for codec
+  // detection or conversion. This also works when a Main10 decoder fails.
+  const coverIndex = await attachedMjpegIndex(localOrUrl);
+  if (coverIndex === null) throw new Error("No decodable video frame or attached MJPEG cover");
+  await renderFrame(localOrUrl, outputPath, 0, coverIndex);
+  return readFrame(outputPath);
 }
 
 /**
- * Extract a thumbnail frame from a video URL directly (no download needed).
- * FFmpeg fetches only the bytes it needs via HTTP range requests.
+ * Extract a JPEG thumbnail from a local file path or trusted HTTP(S) video URL.
+ * For remote sources FFmpeg can use HTTP range requests; callers that already
+ * downloaded an original/conversion should pass its local path to avoid reads.
+ * The legacy export name remains unchanged for existing callers.
  *
- * @param videoUrl    - Public URL of the video
+ * @param source      - Local video path, file URL, or trusted video URL
  * @param seekSeconds - Timestamp in seconds to capture (default: 1)
- * @returns JPEG buffer, or null if extraction fails
+ * @returns JPEG buffer, or null if all extraction attempts fail
  */
 export async function extractVideoThumbnailFromUrl(
-  videoUrl: string,
-  seekSeconds = 1
+  source: string,
+  seekSeconds = 1,
 ): Promise<Buffer | null> {
   const uniqueId = nanoid(12);
-  const tempDir = os.tmpdir();
-  const outputPath = path.join(tempDir, `vthumb_out_${uniqueId}.jpg`);
-
+  const outputPath = path.join(os.tmpdir(), `vthumb_out_${uniqueId}.jpg`);
   try {
-    return await extractFrame(videoUrl, outputPath, seekSeconds);
-  } catch (err) {
-    console.error("[VideoThumbnail] Failed to extract thumbnail from URL:", err);
+    return await extractFrame(source, outputPath, seekSeconds);
+  } catch {
+    console.warn("[VideoThumbnail] No decodable video frame or attached MJPEG cover");
     return null;
   } finally {
-    try { fs.unlinkSync(outputPath); } catch { /* ignore */ }
+    removePartialFrame(outputPath);
   }
 }
 
-/**
- * Extract a thumbnail frame from a video buffer.
- * Writes the buffer to a temp file, runs ffmpeg, reads the output JPEG, then cleans up.
- *
- * @param videoBuffer - Raw video file bytes
- * @param mimeType    - MIME type of the video (e.g. "video/mp4")
- * @param seekSeconds - Timestamp in seconds to capture (default: 1)
- * @returns JPEG buffer, or null if extraction fails
- */
+/** Extract a JPEG thumbnail from a video buffer; prefer local paths for large videos. */
 export async function extractVideoThumbnail(
   videoBuffer: Buffer,
   mimeType: string,
-  seekSeconds = 1
+  seekSeconds = 1,
 ): Promise<Buffer | null> {
   const ext = mimeType.includes("quicktime") ? ".mov"
     : mimeType.includes("webm") ? ".webm"
     : mimeType.includes("avi") ? ".avi"
     : ".mp4";
-
   const uniqueId = nanoid(12);
-  const tempDir = os.tmpdir();
-  const inputPath = path.join(tempDir, `vthumb_in_${uniqueId}${ext}`);
-  const outputPath = path.join(tempDir, `vthumb_out_${uniqueId}.jpg`);
-
+  const inputPath = path.join(os.tmpdir(), `vthumb_in_${uniqueId}${ext}`);
+  const outputPath = path.join(os.tmpdir(), `vthumb_out_${uniqueId}.jpg`);
   try {
-    // Write video to temp file
     fs.writeFileSync(inputPath, videoBuffer);
-
     return await extractFrame(inputPath, outputPath, seekSeconds);
-  } catch (err) {
-    console.error("[VideoThumbnail] Failed to extract thumbnail:", err);
+  } catch {
+    console.warn("[VideoThumbnail] No decodable video frame or attached MJPEG cover");
     return null;
   } finally {
-    // Clean up temp files
     try { fs.unlinkSync(inputPath); } catch { /* ignore */ }
-    try { fs.unlinkSync(outputPath); } catch { /* ignore */ }
+    removePartialFrame(outputPath);
   }
 }

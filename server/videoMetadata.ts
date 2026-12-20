@@ -1,11 +1,12 @@
-/** Video metadata from ffprobe and ExifTool; never infer GPS from a filename. */
+/** Video metadata from ffprobe and ExifTool; never infer codec or GPS from a filename. */
 import { execFile } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
 
 export interface VideoMetadata {
   latitude: number | null;
@@ -23,10 +24,21 @@ export interface VideoMetadata {
   warnings: string[];
 }
 
-function run(binary: string, args: string[], timeout: number): Promise<string> {
+function run(binary: string, args: string[], timeout: number, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(binary, args, { timeout, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
-      (error, stdout) => error ? reject(error) : resolve(stdout));
+    execFile(binary, args, { timeout, signal, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 },
+      (error, stdout) => {
+        // execFile errors include the entire command, potentially a private signed URL.
+        if (error) {
+          const safeError = new Error(signal?.aborted
+            ? "Video metadata operation aborted"
+            : "Video metadata command failed or timed out");
+          if (signal?.aborted) safeError.name = "AbortError";
+          reject(safeError);
+        } else {
+          resolve(stdout);
+        }
+      });
   });
 }
 
@@ -52,9 +64,10 @@ function date(value: unknown): string | null {
 function rate(value: unknown): number | null {
   if (typeof value === "string" && value.includes("/")) {
     const [a, b] = value.split("/").map(Number);
-    return b > 0 && Number.isFinite(a) ? a / b : null;
+    return b > 0 && Number.isFinite(a) && a > 0 ? a / b : null;
   }
-  return number(value);
+  const result = number(value);
+  return result !== null && result > 0 ? result : null;
 }
 
 function applyTags(result: VideoMetadata, tags: Record<string, unknown>): void {
@@ -90,15 +103,31 @@ function applyTags(result: VideoMetadata, tags: Record<string, unknown>): void {
   result.frameRate ??= rate(get("videoframerate", "framerate"));
   result.originalWidth ??= number(get("imagewidth", "sourceimagewidth"));
   result.originalHeight ??= number(get("imageheight", "sourceimageheight"));
-  result.videoCodec ??= text(get("compressorid", "videocodec"));
+  // Codec must come exclusively from the main ffprobe video stream, not tags.
 }
 
-/** Stream to temporary disk, never buffer a multi-GB video in Railway memory. */
-async function readEmbeddedTags(source: string): Promise<Record<string, unknown>> {
+async function readLocalEmbeddedTags(localPath: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  const output = await run(process.env.EXIFTOOL_PATH || "exiftool", [
+    "-json", "-n", "-ee", "-api", "LargeFileSupport=1", "-api", "QuickTimeUTC=1",
+    "-GPSLatitude", "-GPSLongitude", "-GPSLatitudeRef", "-GPSLongitudeRef",
+    "-GPSAltitude", "-GPSAltitudeRef", "-GPSCoordinates", "-AbsoluteAltitude",
+    "-Make", "-Model", "-CameraModelName", "-CameraModel", "-DateTimeOriginal",
+    "-CreationDate", "-CreateDate", "-Duration", "-ImageWidth", "-ImageHeight",
+    "-VideoFrameRate", "-CompressorID", localPath,
+  ], 15_000, signal);
+  const parsed = JSON.parse(output);
+  return parsed[0] || {};
+}
+
+/** Read local files directly; stream remote files to bounded temporary disk, not RAM. */
+async function readEmbeddedTags(source: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  if (!/^https?:\/\//i.test(source)) {
+    const localPath = /^file:\/\//i.test(source) ? fileURLToPath(source) : resolve(source);
+    return readLocalEmbeddedTags(localPath, signal);
+  }
   const dir = await mkdtemp(join(tmpdir(), "mapit-video-metadata-"));
   const localPath = join(dir, "source.mp4");
-  // Timed DJI telemetry needs file bytes. Cap this optional deep scan; ffprobe and
-  // range-based thumbnails still work for larger files or a slow connection.
+  // Timed DJI telemetry needs file bytes. Cap this optional remote deep scan.
   const configured = Number(process.env.VIDEO_METADATA_MAX_BYTES);
   const limit = Number.isFinite(configured) && configured > 0 ? configured : 1024 * 1024 * 1024;
   const controller = new AbortController();
@@ -120,16 +149,7 @@ async function readEmbeddedTags(source: string): Promise<Record<string, unknown>
     });
     await pipeline(Readable.fromWeb(response.body as any), guard, createWriteStream(localPath), { signal: controller.signal });
     clearTimeout(timer);
-    const output = await run(process.env.EXIFTOOL_PATH || "exiftool", [
-      "-json", "-n", "-ee", "-api", "LargeFileSupport=1", "-api", "QuickTimeUTC=1",
-      "-GPSLatitude", "-GPSLongitude", "-GPSLatitudeRef", "-GPSLongitudeRef",
-      "-GPSAltitude", "-GPSAltitudeRef", "-GPSCoordinates", "-AbsoluteAltitude",
-      "-Make", "-Model", "-CameraModelName", "-CameraModel", "-DateTimeOriginal",
-      "-CreationDate", "-CreateDate", "-Duration", "-ImageWidth", "-ImageHeight",
-      "-VideoFrameRate", "-CompressorID", localPath,
-    ], 15_000);
-    const parsed = JSON.parse(output);
-    return parsed[0] || {};
+    return await readLocalEmbeddedTags(localPath, signal);
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -137,39 +157,68 @@ async function readEmbeddedTags(source: string): Promise<Record<string, unknown>
   }
 }
 
-export async function extractVideoMetadata(source: string): Promise<VideoMetadata> {
+/**
+ * Quick ffprobe-only inspection of a local file or trusted HTTP(S) URL.
+ * The first non-attached video stream matches ffmpeg's 0:V:0 mapping. Probe
+ * failure, missing main video, or an unknown codec throws: never guess H.264.
+ * The optional signal lets conversion workers cancel output verification.
+ */
+export async function probeVideoMetadata(source: string, signal?: AbortSignal): Promise<VideoMetadata> {
+  let probe: any;
+  try {
+    const input = /^https?:\/\//i.test(source) ? source
+      : /^file:\/\//i.test(source) ? fileURLToPath(source) : resolve(source);
+    const output = await run(process.env.FFPROBE_PATH || "ffprobe", [
+      "-v", "error", "-rw_timeout", "10000000", "-threads", "1",
+      "-show_format", "-show_streams", "-of", "json", input,
+    ], 20_000, signal);
+    probe = JSON.parse(output);
+  } catch {
+    const error = new Error(signal?.aborted
+      ? "Video probe aborted"
+      : "Video probe failed; check FFPROBE_PATH and source access");
+    if (signal?.aborted) error.name = "AbortError";
+    throw error;
+  }
+  const streams: any[] = Array.isArray(probe?.streams) ? probe.streams : [];
+  const video = streams.find(stream => stream.codec_type === "video" &&
+    !number(stream.disposition?.attached_pic));
+  if (!video) throw new Error("Video probe failed: no main video stream (attached pictures are not video)");
+  const codec = text(video.codec_name)?.toLowerCase();
+  if (!codec || codec === "unknown") throw new Error("Video probe failed: main video codec is unknown");
   const result: VideoMetadata = {
     latitude: null, longitude: null, altitude: null, capturedAt: null,
-    cameraMake: null, cameraModel: null, duration: null, resolution: null,
-    frameRate: null, videoCodec: null, originalWidth: null, originalHeight: null, warnings: [],
+    cameraMake: null, cameraModel: null,
+    duration: number(video.duration) ?? number(probe.format?.duration), resolution: null,
+    frameRate: rate(video.avg_frame_rate) ?? rate(video.r_frame_rate), videoCodec: codec,
+    originalWidth: number(video.width), originalHeight: number(video.height), warnings: [],
   };
-  try {
-    const output = await run(process.env.FFPROBE_PATH || "ffprobe", [
-      "-v", "error", "-rw_timeout", "10000000", "-show_format", "-show_streams", "-of", "json", source,
-    ], 20_000);
-    const probe = JSON.parse(output);
-    const video = probe.streams?.find((stream: any) => stream.codec_type === "video");
-    if (video) {
-      result.duration = number(video.duration) ?? number(probe.format?.duration);
-      result.originalWidth = number(video.width);
-      result.originalHeight = number(video.height);
-      result.frameRate = rate(video.avg_frame_rate) ?? rate(video.r_frame_rate);
-      result.videoCodec = text(video.codec_name);
-    }
-    applyTags(result, probe.format?.tags || {});
-    for (const stream of probe.streams || []) applyTags(result, stream.tags || {});
-  } catch (error) {
-    result.warnings.push("Video probe failed; check FFPROBE_PATH and source access");
-    console.error("[VideoMetadata] ffprobe failed:", error);
+  applyTags(result, probe.format?.tags || {});
+  applyTags(result, video.tags || {});
+  // Do not let an attached cover's timestamps or dimensions describe the video.
+  for (const stream of streams) {
+    if (!number(stream.disposition?.attached_pic)) applyTags(result, stream.tags || {});
   }
+  if (result.originalWidth && result.originalHeight) result.resolution = `${result.originalWidth}x${result.originalHeight}`;
+  return result;
+}
+
+/** Quick codec probe followed by optional embedded DJI/QuickTime telemetry. */
+export async function extractVideoMetadata(source: string, signal?: AbortSignal): Promise<VideoMetadata> {
+  const result = await probeVideoMetadata(source, signal);
   // ExifTool reads DJI's embedded/protobuf telemetry that ffprobe does not expose.
-  if (result.latitude === null || result.cameraModel === null || result.capturedAt === null) {
+  // A worker's already-downloaded original always gets this scan before conversion;
+  // remote callers avoid a full download when ffprobe supplied the required tags.
+  if (!/^https?:\/\//i.test(source) || result.latitude === null || result.cameraModel === null || result.capturedAt === null) {
     try {
-      applyTags(result, await readEmbeddedTags(source));
+      applyTags(result, await readEmbeddedTags(source, signal));
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result.warnings.push(message.includes("byte limit") ? message : "Embedded telemetry unavailable (scan failed or timed out)");
-      console.warn("[VideoMetadata] Embedded telemetry scan:", message);
+      signal?.throwIfAborted();
+      const message = error instanceof Error ? error.message : "";
+      // Only expose our fixed byte-limit warnings, never raw tool/fetch errors.
+      result.warnings.push(message === "Embedded telemetry scan skipped: video exceeds configured byte limit" ||
+        message === "Embedded telemetry scan exceeded byte limit"
+        ? message : "Embedded telemetry unavailable (scan failed or timed out)");
     }
   }
   if (result.originalWidth && result.originalHeight) result.resolution = `${result.originalWidth}x${result.originalHeight}`;

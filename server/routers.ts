@@ -3063,6 +3063,7 @@ export const appRouter = router({
         return {
           success: true,
           successCount: results.success.length,
+          queuedCount: results.queued.length,
           failCount: results.failed.length,
           failed: results.failed,
         };

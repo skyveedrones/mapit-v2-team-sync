@@ -250,10 +250,16 @@ async function startServer() {
 
   // Apply R2 CORS policy at startup so browsers can PUT directly to R2
   ensureR2Cors().catch((err) => console.error('[R2] CORS bootstrap error:', err));
-  
+
+  const { startVideoWorker } = await import('../videoWorker');
+  const stopVideoWorker = startVideoWorker();
+
   // Graceful shutdown
-  process.on('SIGTERM', () => {
+  process.on('SIGTERM', async () => {
     console.log('[Server] SIGTERM received, closing connections...');
+    const deadline = setTimeout(() => process.exit(0), 10_000);
+    deadline.unref();
+    await stopVideoWorker();
     server.close(() => {
       console.log('[Server] Server closed');
       process.exit(0);

@@ -1,0 +1,21 @@
+# MAPIT requirements
+
+## Production and delivery
+
+Keep the existing React/TypeScript application and Git history. Production uses Cloudflare Pages for the frontend, Railway for the backend, GitHub main for deployment, Clerk authentication, Stripe billing, and Cloudflare R2 media storage. Do not introduce Manus-dependent production processing. Preserve existing project, media, GIS, survey, client, and subscription behavior.
+
+## Video upload and playback
+
+Every uploaded video is checked using its actual primary video stream, not its extension, filename, resolution, or estimated bitrate. Detect H.264 versus H.265/HEVC. Preserve compatible H.264 without re-encoding. After successful upload, convert H.265/HEVC to an H.264 MP4 playback copy with browser-compatible pixel format, optional audio, and fast-start metadata. Preserve original dimensions and frame rate. Keep the untouched original file.
+
+Upload finalization must not wait for long video processing. Persist processing jobs/status in the existing media record. Use bounded Railway processing, restart recovery, clear failure states, and an explicit retry action. Do not automatically reprocess unrelated existing media.
+
+Use the completed H.264 copy for playback and generate a thumbnail. Display codec-check/conversion status and refresh changed media without requiring a new upload. Keep original-download behavior.
+
+## GPS and metadata preservation
+
+Extract GPS, altitude, capture time, camera metadata, and supported DJI telemetry from the untouched original before conversion. Keep valid saved/manual GPS values. Preserve original telemetry alongside the original file and in MAPIT; embed the representative GPS location and capture timestamp in standard QuickTime fields in the playback MP4 when available. Absence of embedded GPS must remain explicit; do not invent coordinates. Do not promise that proprietary timed DJI tracks are reproduced in H.264 when only original-source retention is supported.
+
+## Validation preference
+
+Run tests only when Clay explicitly requests them. A deployment build is allowed as preparation for the requested change. Do not run unrelated test suites or suggested follow-up tasks.
