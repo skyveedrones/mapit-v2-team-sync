@@ -1,2 +1,2 @@
 [phases.setup]
-nixPkgs = ["ffmpeg", "poppler_utils"]
+nixPkgs = ["ffmpeg", "poppler_utils", "exiftool"]

@@ -8,10 +8,17 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { nanoid } from "nanoid";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
 
 // Use bundled ffmpeg binary from @ffmpeg-installer/ffmpeg when available,
 // otherwise fall back to system ffmpeg (e.g., Railway Nixpacks).
 function setFfmpegPath(): void {
+  if (process.env.FFMPEG_PATH) {
+    ffmpeg.setFfmpegPath(process.env.FFMPEG_PATH);
+    return;
+  }
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
@@ -27,6 +34,42 @@ function setFfmpegPath(): void {
 }
 
 setFfmpegPath();
+
+// Kill timed-out decoders; a Promise timeout alone leaves FFmpeg running.
+async function renderFrame(source: string, outputPath: string, seek: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const command = ffmpeg(source);
+    if (/^https?:\/\//i.test(source)) {
+      command.inputOptions(["-rw_timeout", "10000000"]);
+    }
+    const timer = setTimeout(() => {
+      command.kill("SIGKILL");
+      reject(new Error("Video thumbnail extraction timed out"));
+    }, 20_000);
+    command.seekInput(seek).frames(1)
+      .outputOptions(["-map", "0:v:0", "-an", "-threads", "1", "-vf", "scale=480:-2", "-q:v", "3", "-y"])
+      .output(outputPath)
+      .on("end", () => { clearTimeout(timer); resolve(); })
+      .on("error", (error) => { clearTimeout(timer); reject(error); })
+      .run();
+  });
+}
+
+async function extractFrame(source: string, outputPath: string, seek: number): Promise<Buffer> {
+  try {
+    await renderFrame(source, outputPath, seek);
+    const frame = fs.readFileSync(outputPath);
+    if (frame.length === 0) throw new Error("Empty video frame");
+    return frame;
+  } catch (error) {
+    if (seek <= 0) throw error;
+    try { fs.unlinkSync(outputPath); } catch { /* no partial output */ }
+    await renderFrame(source, outputPath, 0);
+    const frame = fs.readFileSync(outputPath);
+    if (frame.length === 0) throw new Error("Empty video frame");
+    return frame;
+  }
+}
 
 /**
  * Extract a thumbnail frame from a video URL directly (no download needed).
@@ -45,38 +88,7 @@ export async function extractVideoThumbnailFromUrl(
   const outputPath = path.join(tempDir, `vthumb_out_${uniqueId}.jpg`);
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      ffmpeg(videoUrl)
-        .seekInput(seekSeconds)
-        .frames(1)
-        .outputOptions(["-vf", "scale=480:-1", "-q:v", "3"])
-        .output(outputPath)
-        .on("end", () => resolve())
-        .on("error", (err) => {
-          // If seek past end of file, try frame 0
-          if (seekSeconds > 0) {
-            ffmpeg(videoUrl)
-              .seekInput(0)
-              .frames(1)
-              .outputOptions(["-vf", "scale=480:-1", "-q:v", "3"])
-              .output(outputPath)
-              .on("end", () => resolve())
-              .on("error", reject)
-              .run();
-          } else {
-            reject(err);
-          }
-        })
-        .run();
-    });
-
-    if (!fs.existsSync(outputPath)) {
-      console.error("[VideoThumbnail] Output file not created from URL");
-      return null;
-    }
-
-    const thumbBuffer = fs.readFileSync(outputPath);
-    return thumbBuffer;
+    return await extractFrame(videoUrl, outputPath, seekSeconds);
   } catch (err) {
     console.error("[VideoThumbnail] Failed to extract thumbnail from URL:", err);
     return null;
@@ -113,39 +125,7 @@ export async function extractVideoThumbnail(
     // Write video to temp file
     fs.writeFileSync(inputPath, videoBuffer);
 
-    // Run ffmpeg to extract frame
-    await new Promise<void>((resolve, reject) => {
-      ffmpeg(inputPath)
-        .seekInput(seekSeconds)
-        .frames(1)
-        .outputOptions(["-vf", "scale=480:-1", "-q:v", "3"])
-        .output(outputPath)
-        .on("end", () => resolve())
-        .on("error", (err) => {
-          // If seek past end of file, try frame 0
-          if (seekSeconds > 0) {
-            ffmpeg(inputPath)
-              .seekInput(0)
-              .frames(1)
-              .outputOptions(["-vf", "scale=480:-1", "-q:v", "3"])
-              .output(outputPath)
-              .on("end", () => resolve())
-              .on("error", reject)
-              .run();
-          } else {
-            reject(err);
-          }
-        })
-        .run();
-    });
-
-    if (!fs.existsSync(outputPath)) {
-      console.error("[VideoThumbnail] Output file not created");
-      return null;
-    }
-
-    const thumbBuffer = fs.readFileSync(outputPath);
-    return thumbBuffer;
+    return await extractFrame(inputPath, outputPath, seekSeconds);
   } catch (err) {
     console.error("[VideoThumbnail] Failed to extract thumbnail:", err);
     return null;

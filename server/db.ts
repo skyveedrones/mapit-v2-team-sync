@@ -406,7 +406,28 @@ export async function createMedia(mediaItem: InsertMedia) {
     throw new Error("Database not available");
   }
 
-  const result = await db.insert(media).values(mediaItem);
+  // Every upload route (direct, chunked, base64, TUS, onboarding) uses this
+  // writer. Video metadata must not depend on browser EXIF/image decoding.
+  let record = mediaItem;
+  if (mediaItem.mediaType === "video") {
+    try {
+      const { prepareVideoMedia } = await import("./videoProcessing");
+      const prepared = await prepareVideoMedia({
+        url: mediaItem.url,
+        fileKey: mediaItem.fileKey,
+        projectId: mediaItem.projectId,
+        thumbnailUrl: mediaItem.thumbnailUrl,
+      });
+      // Do not erase valid client-provided values when a source lacks tags.
+      const extracted = Object.fromEntries(Object.entries(prepared).filter(([, value]) => value !== null));
+      record = { ...mediaItem, ...extracted };
+    } catch (error) {
+      console.error("[VideoProcessing] Upload saved without enrichment:", error);
+      record = { ...mediaItem, processingStatus: "failed", processingError: "Video processing failed; use Repair video metadata & thumbnails to retry." };
+    }
+  }
+
+  const result = await db.insert(media).values(record);
   const insertId = result[0].insertId;
   
   // Increment the project's media count

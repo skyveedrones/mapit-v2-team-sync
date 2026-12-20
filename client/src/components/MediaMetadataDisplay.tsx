@@ -12,6 +12,7 @@ import {
   Clock,
   Gauge,
   AlertCircle,
+  FileVideo,
 } from "lucide-react";
 
 interface MediaMetadataDisplayProps {
@@ -21,6 +22,10 @@ interface MediaMetadataDisplayProps {
   capturedAt?: Date | string | null;
   cameraMake?: string | null;
   cameraModel?: string | null;
+  duration?: number | string | null;
+  resolution?: string | null;
+  frameRate?: number | string | null;
+  videoCodec?: string | null;
   fileSize?: number;
   onEditGps?: () => void;
   canEdit?: boolean;
@@ -35,6 +40,10 @@ export function MediaMetadataDisplay({
   capturedAt,
   cameraMake,
   cameraModel,
+  duration,
+  resolution,
+  frameRate,
+  videoCodec,
   fileSize,
   onEditGps,
   canEdit = false,
@@ -44,7 +53,19 @@ export function MediaMetadataDisplay({
   // Check if we have any metadata
   const hasGpsData = latitude !== null && latitude !== undefined && longitude !== null && longitude !== undefined;
   const hasCameraData = cameraMake || cameraModel;
-  const hasMetadata = hasGpsData || hasCameraData || altitude || capturedAt;
+  const hasVideoData = duration !== null && duration !== undefined
+    || !!resolution
+    || frameRate !== null && frameRate !== undefined
+    || !!videoCodec;
+  const hasMetadata = hasGpsData || hasCameraData || altitude || capturedAt || hasVideoData;
+
+  const durationSeconds = duration !== null && duration !== undefined ? Number(duration) : null;
+  const frameRateValue = frameRate !== null && frameRate !== undefined ? Number(frameRate) : null;
+  const formatDuration = (seconds: number) => {
+    const totalSeconds = Math.max(0, Math.round(seconds));
+    const minutes = Math.floor(totalSeconds / 60);
+    return `${minutes}:${String(totalSeconds % 60).padStart(2, "0")}`;
+  };
 
   if (!hasMetadata && !canEdit) {
     return (
@@ -148,6 +169,30 @@ export function MediaMetadataDisplay({
               <p className="text-xs text-muted-foreground">
                 {new Date(capturedAt).toLocaleString()}
               </p>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* Video Information */}
+      {hasVideoData && (
+        <Card className="p-3">
+          <div className="flex items-start gap-2">
+            <FileVideo className="h-4 w-4 mt-0.5 text-indigo-600 flex-shrink-0" />
+            <div>
+              <p className="text-xs font-medium text-foreground">Video Details</p>
+              {durationSeconds !== null && Number.isFinite(durationSeconds) && (
+                <p className="text-xs text-muted-foreground">Duration: {formatDuration(durationSeconds)}</p>
+              )}
+              {resolution && (
+                <p className="text-xs text-muted-foreground">Resolution: {resolution}</p>
+              )}
+              {frameRateValue !== null && Number.isFinite(frameRateValue) && (
+                <p className="text-xs text-muted-foreground">Frame rate: {frameRateValue} fps</p>
+              )}
+              {videoCodec && (
+                <p className="text-xs text-muted-foreground">Codec: {videoCodec}</p>
+              )}
             </div>
           </div>
         </Card>

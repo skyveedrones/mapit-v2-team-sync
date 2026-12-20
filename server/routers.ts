@@ -121,7 +121,6 @@ import { storagePut, storageGet, storageDownload, storageGetUploadUrl, assembleC
 // Cloudinary imports removed - now using S3 storage
 import { applyWatermark, WatermarkOptions, generateThumbnail } from "./watermark";
 import { applyVideoWatermarkFromBuffers, VideoWatermarkOptions } from "./videoWatermark";
-import { extractVideoThumbnail } from "./videoThumbnail";
 import { uploadHighResolutionMedia } from "./highres-upload";
 import { extractImageMetadata, formatMetadataForDisplay, isMapGradeAccuracy } from "./metadataExtractor";
 
@@ -2327,21 +2326,7 @@ export const appRouter = router({
           }
         }
 
-        // For videos without a client thumbnail: use URL-based ffmpeg (no download needed)
-        if (isVideo && !thumbnailUrl) {
-          try {
-            const { extractVideoThumbnailFromUrl } = await import('./videoThumbnail');
-            const thumbBuffer = await extractVideoThumbnailFromUrl(url, 1);
-            if (thumbBuffer) {
-              const thumbKey = `projects/${input.projectId}/thumbnails/${uniqueId}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, "image/jpeg");
-              thumbnailUrl = thumbResult.url;
-              console.log(`[VideoThumbnail] URL-based thumbnail generated: ${thumbnailUrl}`);
-            }
-          } catch (err) {
-            console.error("[VideoThumbnail] URL-based thumbnail failed, will backfill via Regenerate:", err);
-          }
-        }
+        // Video enrichment is centralized in createMedia (authenticated range reads).
 
         // Create media record in database (with GPS metadata from client)
         const mediaItem = await createMedia({
@@ -2447,22 +2432,7 @@ export const appRouter = router({
           }
         }
 
-        // Server-side video thumbnail fallback
-        if (isVideo && !thumbnailUrl) {
-          try {
-            const { url: vidUrl } = await storageGet(input.fileKey);
-            const vidResp = await fetch(vidUrl);
-            const vidBuf = Buffer.from(await vidResp.arrayBuffer());
-            const thumbBuffer = await extractVideoThumbnail(vidBuf, input.mimeType);
-            if (thumbBuffer) {
-              const thumbKey = `projects/${input.projectId}/thumbnails/${uniqueId}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, 'image/jpeg');
-              thumbnailUrl = thumbResult.url;
-            }
-          } catch (err) {
-            console.error('[DirectUpload] Video thumbnail failed:', err);
-          }
-        }
+        // Video enrichment is centralized in createMedia; do not buffer the video.
 
         const mediaItem = await createMedia({
           projectId: input.projectId,
@@ -2573,21 +2543,7 @@ export const appRouter = router({
           const thumbResult = await storagePut(thumbKey, thumbnailBuffer, "image/jpeg");
           thumbnailUrl = thumbResult.url;
         }
-        // Server-side video thumbnail fallback (when client couldn't generate one, e.g. H.265)
-        if (isVideo && !thumbnailUrl) {
-          try {
-            console.log(`[VideoThumbnail] Generating server-side thumbnail for: ${input.filename}`);
-            const thumbBuffer = await extractVideoThumbnail(buffer, input.mimeType);
-            if (thumbBuffer) {
-              const thumbKey = `projects/${input.projectId}/thumbnails/${uniqueId}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, "image/jpeg");
-              thumbnailUrl = thumbResult.url;
-              console.log(`[VideoThumbnail] Server-side thumbnail generated: ${thumbnailUrl}`);
-            }
-          } catch (err) {
-            console.error("[VideoThumbnail] Failed to generate server-side thumbnail:", err);
-          }
-        }
+        // Video enrichment is centralized in createMedia.
         // Create media record in database
         const mediaItem = await createMedia({
           projectId: input.projectId,
@@ -2750,24 +2706,7 @@ export const appRouter = router({
             thumbnailUrl = fileUrl; // Fall back to original
           }
         }
-        // Server-side video thumbnail generation (finalizePhotoUpload path)
-        if (input.mimeType.startsWith("video/")) {
-          try {
-            console.log(`[VideoThumbnail] Generating server-side thumbnail for: ${input.filename}`);
-            const response = await fetch(fileUrl);
-            const arrayBuffer = await response.arrayBuffer();
-            const videoBuffer = Buffer.from(arrayBuffer);
-            const thumbBuffer = await extractVideoThumbnail(videoBuffer, input.mimeType);
-            if (thumbBuffer) {
-              const thumbKey = `projects/${input.projectId}/thumbnails/${nanoid(12)}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, "image/jpeg");
-              thumbnailUrl = thumbResult.url;
-              console.log(`[VideoThumbnail] Server-side thumbnail generated: ${thumbnailUrl}`);
-            }
-          } catch (err) {
-            console.error("[VideoThumbnail] Failed to generate server-side thumbnail:", err);
-          }
-        }
+        // Video enrichment is centralized in createMedia; do not buffer the video.
 
         // Create media record
         const mediaItem = await createMedia({
@@ -2836,29 +2775,11 @@ export const appRouter = router({
           const thumbnailResult = await storagePut(thumbnailKey, thumbnailBuffer, "image/jpeg");
           thumbnailUrl = thumbnailResult.url;
         }
-        // Server-side video thumbnail fallback for TUS uploads (when client couldn't generate one)
-        if (input.mimeType.startsWith("video/") && !thumbnailUrl) {
-          try {
-            console.log(`[VideoThumbnail] Generating server-side thumbnail for TUS upload: ${input.filename}`);
-            const response = await fetch(input.fileUrl);
-            const arrayBuffer = await response.arrayBuffer();
-            const videoBuffer = Buffer.from(arrayBuffer);
-            const thumbBuffer = await extractVideoThumbnail(videoBuffer, input.mimeType);
-            if (thumbBuffer) {
-              const uniqueId2 = nanoid(12);
-              const thumbKey = `projects/${input.projectId}/thumbnails/${uniqueId2}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, "image/jpeg");
-              thumbnailUrl = thumbResult.url;
-              console.log(`[VideoThumbnail] Server-side thumbnail generated for TUS: ${thumbnailUrl}`);
-            }
-          } catch (err) {
-            console.error("[VideoThumbnail] Failed to generate server-side thumbnail for TUS:", err);
-          }
-        }
+        // Video enrichment is centralized in createMedia; do not buffer the video.
 
         // Extract file key from URL
         const urlParts = new URL(input.fileUrl);
-        const fileKey = urlParts.pathname.replace(/^\//, "");
+        const fileKey = decodeURIComponent(urlParts.pathname.replace(/^\//, ""));
 
         // Create media record in database
         const mediaItem = await createMedia({
@@ -6575,21 +6496,7 @@ export const appRouter = router({
             thumbnailUrl = thumbResult.url;
           } catch { /* non-fatal */ }
         }
-        // Server-side video thumbnail fallback (when client couldn't generate one, e.g. H.265)
-        if (isVideo && !thumbnailUrl) {
-          try {
-            console.log(`[VideoThumbnail] Generating server-side thumbnail for onboarding: ${input.filename}`);
-            const thumbBuffer = await extractVideoThumbnail(combinedBuffer, input.mimeType);
-            if (thumbBuffer) {
-              const thumbKey = `projects/${input.projectId}/thumbnails/${uniqueId}-thumb.jpg`;
-              const thumbResult = await storagePut(thumbKey, thumbBuffer, 'image/jpeg');
-              thumbnailUrl = thumbResult.url;
-              console.log(`[VideoThumbnail] Server-side thumbnail generated for onboarding: ${thumbnailUrl}`);
-            }
-          } catch (err) {
-            console.error('[VideoThumbnail] Failed to generate server-side thumbnail for onboarding:', err);
-          }
-        }
+        // Video enrichment is centralized in createMedia.
         // Create media record with GPS metadata passed from client
         const mediaItem = await createMedia({
           projectId: input.projectId,
@@ -6608,7 +6515,7 @@ export const appRouter = router({
           cameraModel: input.cameraModel ?? null,
           thumbnailUrl,
         });
-        return { success: true, mediaId: mediaItem.id, url, thumbnailUrl };
+        return { success: true, mediaId: mediaItem.id, url, thumbnailUrl: mediaItem.thumbnailUrl };
       }),
     /**
      * Instant sample project clone.

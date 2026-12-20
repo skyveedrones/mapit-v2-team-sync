@@ -197,6 +197,15 @@ export async function storageDownload(
   return { buffer, contentType };
 }
 
+/** Signed GET for video tools; avoids public-host caching/access failures. */
+export async function storageGetReadUrl(relKey: string): Promise<string> {
+  const { client, bucket } = getR2Config();
+  return getSignedUrl(client, new GetObjectCommand({
+    Bucket: bucket,
+    Key: normalizeKey(relKey),
+  }), { expiresIn: 600 });
+}
+
 /**
  * Generate a presigned PUT URL so the browser can upload directly to R2,
  * bypassing the Railway server entirely (no memory / timeout limits).

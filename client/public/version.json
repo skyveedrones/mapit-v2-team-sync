@@ -1,11 +1,11 @@
 {
-  "version": "2.4.329",
-  "commit": "d94e1a0",
-  "fullCommit": "d94e1a0b29a3e703f99873cd3270ab0e7bdab562",
-  "hash": "d94e1a0",
-  "fullHash": "d94e1a0b29a3e703f99873cd3270ab0e7bdab562",
+  "version": "2.4.330",
+  "commit": "f3250ae",
+  "fullCommit": "f3250ae5feb81fac767470c4df8fe03cafba04dd",
+  "hash": "f3250ae",
+  "fullHash": "f3250ae5feb81fac767470c4df8fe03cafba04dd",
   "branch": "main",
-  "buildDate": "2026-10-20T01:48:21.910Z",
-  "timestamp": 1792460901910,
-  "buildTime": "10/20/2026, 1:48:21 AM"
+  "buildDate": "2026-12-20T04:10:33.428Z",
+  "timestamp": 1797739833428,
+  "buildTime": "12/20/2026, 4:10:33 AM"
 }

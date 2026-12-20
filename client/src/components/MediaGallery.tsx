@@ -105,6 +105,10 @@ const LazyImage = memo(function LazyImage({ src, alt, className, onError }: Lazy
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    setLoaded(false);
+  }, [src]);
+
+  useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const observer = new IntersectionObserver(
@@ -156,7 +160,13 @@ const MediaCard = memo(function MediaCard({
   onCardClick,
   onToggleSelection,
 }: MediaCardProps) {
-  const thumbSrc = cloudinaryGalleryThumb(item.mediaType === "photo" ? item.url : (item.thumbnailUrl || item.url));
+  const thumbnailUrl = item.mediaType === "video" ? item.thumbnailUrl : item.url;
+  const thumbSrc = thumbnailUrl ? cloudinaryGalleryThumb(thumbnailUrl) : "";
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbnailFailed(false);
+  }, [thumbnailUrl]);
 
   return (
     <div
@@ -168,15 +178,20 @@ const MediaCard = memo(function MediaCard({
       style={{ contentVisibility: "auto" }}
       onClick={() => !isDemoProject && onCardClick(item)}
     >
-      <LazyImage
-        src={thumbSrc}
-        alt={item.filename}
-        onError={(e) => {
-          if (item.mediaType === "video" && (e.currentTarget as HTMLImageElement).src !== item.url) {
-            (e.currentTarget as HTMLImageElement).src = item.url;
-          }
-        }}
-      />
+      {item.mediaType === "video" && (!thumbSrc || thumbnailFailed) ? (
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-muted text-muted-foreground">
+          <FileVideo className="h-10 w-10" />
+          <span className="text-xs font-medium">Preview unavailable</span>
+        </div>
+      ) : (
+        <LazyImage
+          src={thumbSrc}
+          alt={item.filename}
+          onError={() => {
+            if (item.mediaType === "video") setThumbnailFailed(true);
+          }}
+        />
+      )}
 
       {/* Video play icon overlay */}
       {item.mediaType === "video" && (
@@ -257,10 +272,9 @@ const MediaCard = memo(function MediaCard({
   // Custom comparison: only re-render if selection, data, or marker number changes
   prev.isSelected === next.isSelected &&
   prev.markerNumber === next.markerNumber &&
-  prev.item.id === next.item.id &&
-  prev.item.url === next.item.url &&
-  prev.item.thumbnailUrl === next.item.thumbnailUrl &&
-  prev.canEditMedia === next.canEditMedia
+  prev.item === next.item &&
+  prev.canEditMedia === next.canEditMedia &&
+  prev.isDemoProject === next.isDemoProject
 );
 
 // ── VirtualMediaGrid: VList-based virtual scrolling for 50+ items ─────────────
@@ -415,16 +429,18 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
       setIsRegenerating(false);
       utils.media.list.invalidate({ projectId, flightId });
       if (result.successCount > 0) {
-        toast.success(`Regenerated ${result.successCount} thumbnail${result.successCount !== 1 ? 's' : ''}${result.failCount > 0 ? ` (${result.failCount} failed)` : ''}`);
+        toast.success(result.failCount > 0
+          ? 'Some video metadata and thumbnails could not be repaired'
+          : 'Video metadata and thumbnails repaired');
       } else if (result.failCount > 0) {
-        toast.error(`Failed to regenerate ${result.failCount} thumbnail${result.failCount !== 1 ? 's' : ''}`);
+        toast.error('Failed to repair video metadata and thumbnails');
       } else {
-        toast.info('No video thumbnails needed regeneration');
+        toast.info('No video metadata or thumbnails needed repair');
       }
     },
     onError: (error) => {
       setIsRegenerating(false);
-      toast.error(`Failed to regenerate thumbnails: ${error.message}`);
+      toast.error(`Failed to repair video metadata and thumbnails: ${error.message}`);
     },
   });
 
@@ -863,7 +879,7 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
                         disabled={isRegenerating}
                       >
                         <RefreshCw className={`h-4 w-4 mr-2 ${isRegenerating ? 'animate-spin' : ''}`} />
-                        {isRegenerating ? 'Regenerating...' : 'Regenerate Video Thumbnails'}
+                        {isRegenerating ? 'Repairing...' : 'Repair video metadata & thumbnails'}
                       </DropdownMenuItem>
                       {canDeleteMedia && (
                       <>
@@ -1350,9 +1366,13 @@ export function MediaGallery({ projectId, flightId, canEdit = true, onUploadClic
                       latitude={selectedMedia.latitude ? parseFloat(selectedMedia.latitude) : null}
                       longitude={selectedMedia.longitude ? parseFloat(selectedMedia.longitude) : null}
                       altitude={selectedMedia.altitude ? parseFloat(selectedMedia.altitude) : null}
-                      capturedAt={selectedMedia.createdAt}
+                      capturedAt={selectedMedia.capturedAt}
                       cameraMake={selectedMedia.cameraMake}
                       cameraModel={selectedMedia.cameraModel}
+                      duration={selectedMedia.duration != null ? Number(selectedMedia.duration) : null}
+                      resolution={selectedMedia.resolution}
+                      frameRate={selectedMedia.frameRate != null ? Number(selectedMedia.frameRate) : null}
+                      videoCodec={selectedMedia.videoCodec}
                       fileSize={selectedMedia.fileSize}
                       canEdit={canEditMedia}
                       mediaId={selectedMedia.id}
